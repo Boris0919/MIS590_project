@@ -10,14 +10,28 @@ MAX_TOP_K = 50
 
 
 # ---------------------------------------------------------------------------
-# [3] TODO(A): metadata source
+# [3] A: metadata source
 # ---------------------------------------------------------------------------
-# MOCK: a hard-coded list. Replace with A's cleaned DataFrame, loaded ONCE at
-# startup (not per request), e.g.
-#     import pandas as pd
-#     GAMES_DF = pd.read_parquet("data/games_clean.parquet").set_index("game_id")
-# and make get_game_metadata() below read from it.
+# A's cleaned data (data/games_clean.parquet, built by preprocessing/preprocess.py),
+# loaded ONCE at startup. Indexed by app_id (int); the API's game_id is str(app_id).
+# If the parquet is missing, the API falls back to the mock list below.
+from pathlib import Path
 
+import pandas as pd
+
+DATA_PATH = Path(__file__).resolve().parent / "data" / "games_clean.parquet"
+try:
+    GAMES_DF = pd.read_parquet(
+        DATA_PATH,
+        columns=["app_id", "name", "short_description", "header_image",
+                 "price", "is_free", "is_multiplayer"],
+    ).set_index("app_id")
+except (FileNotFoundError, OSError):
+    GAMES_DF = None
+
+# MOCK: still used by the mock retrievers below. Delete once B / C / D plug in real ones.
+# Note: mock id "1002" collides with a real game (Rag Doll Kung Fu); when the
+# parquet is loaded, real data wins, so that one mock result shows the real game.
 MOCK_GAMES = [
     {"game_id": "1001", "name": "Quiet Meadows", "description": "Relaxing open-world exploration game with a gentle ambient soundtrack and beautiful art style.", "header_image": None},
     {"game_id": "1002", "name": "Wanderlight", "description": "Explore a vast open world at your own pace. Relaxing, colorful, no combat.", "header_image": None},
@@ -38,13 +52,18 @@ _MOCK_BY_ID = {g["game_id"]: g for g in MOCK_GAMES}
 def get_game_metadata(game_id: str):
     """Return {name, description, header_image} for a game_id, or None.
 
-    TODO(A): replace the body with a lookup into A's DataFrame, e.g.
-        row = GAMES_DF.loc[int(game_id)]
-        return {"name": row["name"],
-                "description": row["short_description"],
-                "header_image": row.get("header_image")}
+    Looks up A's cleaned data first; falls back to the mock list.
     Keep the returned keys the same: the response shape is a contract.
     """
+    if GAMES_DF is not None:
+        try:
+            row = GAMES_DF.loc[int(game_id)]
+        except (KeyError, ValueError):
+            row = None
+        if row is not None:
+            return {"name": row["name"],
+                    "description": row["short_description"],
+                    "header_image": row["header_image"] or None}
     return _MOCK_BY_ID.get(game_id)
 
 
@@ -142,7 +161,8 @@ def error(msg: str, code: int = 400):
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "mode": "mock"})
+    return jsonify({"status": "ok", "mode": "mock" if GAMES_DF is None else "data",
+                    "games_loaded": 0 if GAMES_DF is None else len(GAMES_DF)})
 
 
 @app.post("/search")

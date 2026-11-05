@@ -1,0 +1,67 @@
+=== 清洗統計 ===
+原始筆數: 147,352
+  去除 缺名稱: 1
+  去除 缺簡介/過短: 10,970
+  去除 不支援英文: 4,426
+  去除 簡介非英文: 374
+  去除 非遊戲軟體: 1,446
+  去除 重複: 115
+最終筆數: 130,020
+
+=== doc_text 長度（以空白分詞，約略 = token 數 x 0.75）===
+count    130020.0
+mean         61.2
+std          16.3
+min          14.0
+25%          50.0
+50%          62.0
+75%          73.0
+max         144.0
+超過 200 字（可能被 MiniLM 256 token 截斷）: 0.0%
+
+=== 欄位分布 ===
+免費遊戲: 14.1%
+多人遊戲: 18.4%
+成人內容: 2.1%
+沒有任何 tag: 39.8%
+
+=== 最常見 Genres ===
+genres
+Indie                    93717
+Casual                   59073
+Action                   52669
+Adventure                49698
+Simulation               29074
+Strategy                 26517
+RPG                      22264
+Early Access             13839
+Free To Play             13359
+Sports                    5539
+Racing                    4505
+Massively Multiplayer     2597
+Violent                    402
+Gore                       247
+Utilities                  230
+
+=== 最常見 Tags ===
+tags
+Indie             32679
+Action            29140
+Casual            28425
+Adventure         25586
+Singleplayer      19972
+2D                17475
+Strategy          14040
+Puzzle            13463
+Simulation        13349
+RPG               11467
+3D                10553
+Arcade             8975
+Pixel Graphics     8951
+Exploration        8806
+First-Person       7897
+Cute               7279
+Platformer         7262
+Shooter            7103
+Horror             6984
+Atmospheric        6775

@@ -1,0 +1,15 @@
+# 原始資料（約 1 GB，請自行從 Kaggle 下載）
+games.json
+games.csv
+
+# Excel 只供檢視，不上傳
+*.xlsx
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 編輯器
+.vscode/
