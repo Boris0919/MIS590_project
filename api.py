@@ -114,19 +114,20 @@ _MOCK_SYNONYMS = {
 }
 
 
-def retrieve_sbert(query: str, top_k: int):
-    """TODO(C): replace with SBERT encode + FAISS IndexFlatIP search.
+# [C] Real SBERT retriever: model + FAISS index are loaded ONCE at startup.
+# The index files are NOT in git (see sbert/README.md); if they are missing, fall back to the mock.
+INDEX_DIR = Path(__file__).resolve().parent / "data" / "index" / "sbert"
+try:
+    from sbert.sbert_retriever import SbertRetriever
+    SBERT = SbertRetriever("sentence-transformers/all-MiniLM-L6-v2",
+                           INDEX_DIR / "games.faiss", INDEX_DIR / "app_ids.npy")
+except (FileNotFoundError, RuntimeError, ImportError, OSError) as e:
+    print(f"[sbert] real retriever unavailable ({e}); using mock")
+    SBERT = None
 
-    Real version should look like (model + index loaded once at startup):
-        qv = MODEL.encode([query], normalize_embeddings=True)
-        sims, idx = FAISS_INDEX.search(qv, top_k)
-        return [(DOC_IDS[i], float(s)) for s, i in zip(sims[0], idx[0])]
-    Must return [(game_id: str, score: float)], best first.
-    Scores will be cosine similarities (roughly 0-1), NOT comparable with
-    BM25 scores. The UI compares by rank, not by raw score.
 
-    MOCK: keyword overlap with synonym expansion, scaled to 0-1.
-    """
+def _retrieve_sbert_mock(query: str, top_k: int):
+    """MOCK fallback: keyword overlap with synonym expansion, scaled to 0-1."""
     q = set(_tokenize(query))
     expanded = set(q)
     for t in q:
@@ -139,6 +140,17 @@ def retrieve_sbert(query: str, top_k: int):
             scored.append((g["game_id"], round(min(hit / max(len(q), 1), 1.0), 3)))
     scored.sort(key=lambda x: x[1], reverse=True)
     return scored[:top_k]
+
+def retrieve_sbert(query: str, top_k: int):
+    """SBERT (all-MiniLM-L6-v2, not fine-tuned) encode + FAISS IndexFlatIP search.
+
+    Returns [(game_id: str, score: float)], best first. Scores are cosine similarities
+    (roughly 0-1), NOT comparable with BM25 scores. The UI compares by rank, not by raw score.
+    Falls back to the mock when the index files are missing.
+    """
+    if SBERT is None:
+        return _retrieve_sbert_mock(query, top_k)
+    return SBERT(query, top_k)
 
 
 # Model name (the "model" field in the request) -> retriever function.
