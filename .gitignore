@@ -13,3 +13,8 @@ venv/
 
 # 編輯器
 .vscode/
+
+# SBERT index files (too large for git; shared via Google Drive)
+data/index/
+*.faiss
+*.npy
