@@ -111,6 +111,16 @@ texts = df["doc_text"].tolist()
 - 過濾後仍有 230 款遊戲帶 Utilities 類別，這些同時有遊戲類別（例如 Utilities + Simulation），依規則保留。
 - 最常見的 genres 依序為 Indie（93,717）、Casual（59,073）、Action（52,669）、Adventure（49,698）、Simulation（29,074）。
 
+## EDA（探索性資料分析）
+
+```bash
+pip install matplotlib
+python preprocessing/eda.py                      # 約 30 秒
+python preprocessing/eda.py --raw ../games.json  # 加上「原始資料缺漏」分析，多約 3 分鐘
+```
+
+輸出到 `preprocessing/eda/`：`eda_summary.md`（統計表＋圖表＋主要觀察）與 `figs/` 底下的圖表，可直接用在報告的「資料與前處理」章節。
+
 ## 與 API 的串接（api.py 的 TODO(A)，已完成）
 
 - `api.py` 啟動時讀取一次 `data/games_clean.parquet`，以 `app_id` 建索引，`get_game_metadata()` 從這裡回傳名稱、簡介、封面圖。
