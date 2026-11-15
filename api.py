@@ -1,3 +1,4 @@
+import os
 import re
 import time
 
@@ -19,7 +20,10 @@ from pathlib import Path
 
 import pandas as pd
 
-DATA_PATH = Path(__file__).resolve().parent / "data" / "games_clean.parquet"
+# STEAM_DATA overrides the file, e.g. STEAM_DATA=data/games_clean_sample.parquet python api.py
+# (the 2,000-row sample is what B's reported numbers and C's FAISS index were built on).
+DATA_PATH = Path(os.environ.get(
+    "STEAM_DATA", Path(__file__).resolve().parent / "data" / "games_clean.parquet"))
 try:
     GAMES_DF = pd.read_parquet(
         DATA_PATH,
@@ -28,6 +32,22 @@ try:
     ).set_index("app_id")
 except (FileNotFoundError, OSError):
     GAMES_DF = None
+
+# ---------------------------------------------------------------------------
+# [1] B: BM25 retriever  (B's bm25_baseline.ipynb, packaged in bm25_retriever.py)
+# ---------------------------------------------------------------------------
+# Built ONCE at startup from the same parquet (reads app_id + doc_text, in file
+# order). The index is read-only afterwards, so concurrent requests are safe.
+# If the parquet is missing, retrieve_bm25() falls back to the mock below.
+from bm25_retriever import BM25Retriever
+
+try:
+    BM25_RETRIEVER = BM25Retriever.from_parquet(DATA_PATH)
+    print(f"[bm25] index ready: {BM25_RETRIEVER.index.N:,} docs "
+          f"in {BM25_RETRIEVER.build_seconds:.1f}s")
+except (FileNotFoundError, OSError) as e:
+    BM25_RETRIEVER = None
+    print(f"[bm25] real index unavailable ({e!r}); serving MOCK bm25 results")
 
 # MOCK: still used by the mock retrievers below. Delete once B / C / D plug in real ones.
 # Note: mock id "1002" collides with a real game (Rag Doll Kung Fu); when the
@@ -80,17 +100,19 @@ def _tokenize(text: str) -> list:
 
 
 def retrieve_bm25(query: str, top_k: int):
-    """TODO(B): replace with the real BM25 retriever.
+    """B's real BM25 (inverted index, k1=1.5, b=0.75, Lucene IDF).
 
-    Real version should look like (B's index is loaded once at startup):
-        scores = BM25_INDEX.get_scores(_tokenize(query))
-        top = argsort(scores)[::-1][:top_k]
-        return [(DOC_IDS[i], float(scores[i])) for i in top if scores[i] > 0]
-    Must return [(game_id: str, score: float)], best first.
-
-    MOCK: plain keyword overlap; the score is an unbounded count, similar in
-    spirit to BM25 (scale differs from SBERT on purpose).
+    Returns [(game_id: str, score: float)], best first. Scores are unbounded
+    BM25 sums, NOT comparable with SBERT cosine similarity.
+    Falls back to the mock when the parquet was not found at startup.
     """
+    if BM25_RETRIEVER is not None:
+        return BM25_RETRIEVER.search(query, top_k)
+    return _mock_bm25(query, top_k)
+
+
+def _mock_bm25(query: str, top_k: int):
+    """MOCK: plain keyword overlap, used only when no data file is available."""
     q = set(_tokenize(query))
     scored = []
     for g in MOCK_GAMES:
@@ -114,20 +136,19 @@ _MOCK_SYNONYMS = {
 }
 
 
-# [C] Real SBERT retriever: model + FAISS index are loaded ONCE at startup.
-# The index files are NOT in git (see sbert/README.md); if they are missing, fall back to the mock.
-INDEX_DIR = Path(__file__).resolve().parent / "data" / "index" / "sbert"
-try:
-    from sbert.sbert_retriever import SbertRetriever
-    SBERT = SbertRetriever("sentence-transformers/all-MiniLM-L6-v2",
-                           INDEX_DIR / "games.faiss", INDEX_DIR / "app_ids.npy")
-except (FileNotFoundError, RuntimeError, ImportError, OSError) as e:
-    print(f"[sbert] real retriever unavailable ({e}); using mock")
-    SBERT = None
+def retrieve_sbert(query: str, top_k: int):
+    """TODO(C): replace with SBERT encode + FAISS IndexFlatIP search.
 
+    Real version should look like (model + index loaded once at startup):
+        qv = MODEL.encode([query], normalize_embeddings=True)
+        sims, idx = FAISS_INDEX.search(qv, top_k)
+        return [(DOC_IDS[i], float(s)) for s, i in zip(sims[0], idx[0])]
+    Must return [(game_id: str, score: float)], best first.
+    Scores will be cosine similarities (roughly 0-1), NOT comparable with
+    BM25 scores. The UI compares by rank, not by raw score.
 
-def _retrieve_sbert_mock(query: str, top_k: int):
-    """MOCK fallback: keyword overlap with synonym expansion, scaled to 0-1."""
+    MOCK: keyword overlap with synonym expansion, scaled to 0-1.
+    """
     q = set(_tokenize(query))
     expanded = set(q)
     for t in q:
@@ -140,17 +161,6 @@ def _retrieve_sbert_mock(query: str, top_k: int):
             scored.append((g["game_id"], round(min(hit / max(len(q), 1), 1.0), 3)))
     scored.sort(key=lambda x: x[1], reverse=True)
     return scored[:top_k]
-
-def retrieve_sbert(query: str, top_k: int):
-    """SBERT (all-MiniLM-L6-v2, not fine-tuned) encode + FAISS IndexFlatIP search.
-
-    Returns [(game_id: str, score: float)], best first. Scores are cosine similarities
-    (roughly 0-1), NOT comparable with BM25 scores. The UI compares by rank, not by raw score.
-    Falls back to the mock when the index files are missing.
-    """
-    if SBERT is None:
-        return _retrieve_sbert_mock(query, top_k)
-    return SBERT(query, top_k)
 
 
 # Model name (the "model" field in the request) -> retriever function.
@@ -174,7 +184,9 @@ def error(msg: str, code: int = 400):
 @app.get("/health")
 def health():
     return jsonify({"status": "ok", "mode": "mock" if GAMES_DF is None else "data",
-                    "games_loaded": 0 if GAMES_DF is None else len(GAMES_DF)})
+                    "games_loaded": 0 if GAMES_DF is None else len(GAMES_DF),
+                    "retrievers": {"bm25": "real" if BM25_RETRIEVER else "mock",
+                                   "sbert": "mock", "sbert_ft": "mock"}})
 
 
 @app.post("/search")
@@ -228,4 +240,6 @@ def search():
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True)
+    # use_reloader=False: the reloader would import this file twice and build the
+    # 130k-doc BM25 index twice (2x startup time and memory).
+    app.run(host="127.0.0.1", port=5001, debug=True, use_reloader=False)

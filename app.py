@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 import streamlit as st
 
-DEFAULT_API = "http://127.0.0.1:5000"  # change if the real API lives elsewhere
+DEFAULT_API = "http://127.0.0.1:5001"  # change if the real API lives elsewhere
 MODELS = ["bm25", "sbert", "sbert_ft"]
 MODEL_LABEL = {
     "bm25": "BM25 (baseline)",
