@@ -138,7 +138,9 @@ _MOCK_SYNONYMS = {
 
 # [C] Real SBERT retriever: model + FAISS index are loaded ONCE at startup.
 # The index files are NOT in git (see sbert/README.md); if they are missing, fall back to the mock.
-INDEX_DIR = Path(__file__).resolve().parent / "data" / "index" / "sbert"
+# SBERT_INDEX overrides the folder, e.g. SBERT_INDEX=data/index/sbert_sample (needed when STEAM_DATA is the sample).
+INDEX_DIR = Path(os.environ.get(
+    "SBERT_INDEX", Path(__file__).resolve().parent / "data" / "index" / "sbert"))
 try:
     from sbert.sbert_retriever import SbertRetriever
     SBERT = SbertRetriever("sentence-transformers/all-MiniLM-L6-v2",
@@ -146,6 +148,15 @@ try:
 except (FileNotFoundError, RuntimeError, ImportError, OSError) as e:
     print(f"[sbert] real retriever unavailable ({e}); using mock")
     SBERT = None
+
+# Sanity check: the SBERT index and the loaded data must come from the same parquet. If most indexed
+# games are missing from the data (e.g. STEAM_DATA=sample but the full SBERT index), api.py skips them
+# and searches return almost nothing.
+if SBERT is not None and GAMES_DF is not None:
+    _in_data = pd.Index([int(g) for g in SBERT.doc_ids]).isin(GAMES_DF.index).mean()
+    if _in_data < 0.99:
+        print(f"[sbert] WARNING: only {_in_data:.1%} of the indexed games exist in {DATA_PATH.name}; "
+              "set STEAM_DATA and SBERT_INDEX as a matching pair (both sample, or both full)")
 
 
 def _retrieve_sbert_mock(query: str, top_k: int):
@@ -176,6 +187,64 @@ def retrieve_sbert(query: str, top_k: int):
     return SBERT(query, top_k)
 
 
+# ---------------------------------------------------------------------------
+# [C] Metadata filters (price / multiplayer), applied to EVERY model the same way
+# ---------------------------------------------------------------------------
+# Lookup tables are built ONCE at startup from A's data (O(1) per hit). A filter is applied
+# AFTER retrieval: ask the retriever for more candidates than top_k, drop the games that fail
+# the filter, keep the first top_k survivors. The index itself is never filtered or re-ordered.
+if GAMES_DF is not None:
+    _PRICE = GAMES_DF["price"].astype(float).to_dict()
+    _MULTI = GAMES_DF["is_multiplayer"].fillna(False).astype(bool).to_dict()
+else:
+    _PRICE, _MULTI = {}, {}
+
+
+def _passes(gid, max_price, multiplayer_only) -> bool:
+    """True if the game satisfies the filters. Games with unknown metadata fail an active filter."""
+    try:
+        key = int(gid)
+    except ValueError:
+        return False
+    if max_price is not None:
+        p = _PRICE.get(key)
+        if p is None or p != p or p > max_price:  # p != p: price is NaN
+            return False
+    if multiplayer_only and not _MULTI.get(key, False):
+        return False
+    return True
+
+
+def _search_with_filters(retriever, query, top_k, max_price=None, multiplayer_only=False):
+    """retriever(query, k) -> [(game_id, score)], best first.
+
+    Exact: the result is the first top_k games of the retriever's full ranking that pass the
+    filters. With no filter it is a plain retriever call (same behaviour as before).
+    """
+    if max_price is None and not multiplayer_only:
+        return retriever(query, top_k)
+    cap = max(len(GAMES_DF), top_k) if GAMES_DF is not None else top_k
+    fetch = min(max(top_k * 10, 100), cap)
+    while True:
+        hits = retriever(query, fetch)
+        kept = [(g, s) for g, s in hits if _passes(g, max_price, multiplayer_only)]
+        # stop when: enough survivors / the retriever has nothing more to give / we asked for everything
+        if len(kept) >= top_k or len(hits) < fetch or fetch >= cap:
+            return kept[:top_k]
+        fetch = min(fetch * 5, cap)
+
+
+def _extra_fields(gid) -> dict:
+    """Extra result fields for the UI (None when unknown, e.g. mock games)."""
+    try:
+        key = int(gid)
+    except ValueError:
+        return {"price": None, "is_multiplayer": None}
+    p, m = _PRICE.get(key), _MULTI.get(key)
+    return {"price": None if p is None or p != p else round(p, 2),
+            "is_multiplayer": None if m is None else bool(m)}
+
+
 # Model name (the "model" field in the request) -> retriever function.
 # TODO(D): when the fine-tuned model is ready, point "sbert_ft" at D's
 # retriever (same interface as retrieve_sbert).
@@ -199,7 +268,8 @@ def health():
     return jsonify({"status": "ok", "mode": "mock" if GAMES_DF is None else "data",
                     "games_loaded": 0 if GAMES_DF is None else len(GAMES_DF),
                     "retrievers": {"bm25": "real" if BM25_RETRIEVER else "mock",
-                                   "sbert": "mock", "sbert_ft": "mock"}})
+                                   "sbert": "real" if SBERT is not None else "mock",
+                                   "sbert_ft": "mock"}})
 
 
 @app.post("/search")
@@ -220,10 +290,20 @@ def search():
     if not isinstance(top_k, int) or isinstance(top_k, bool) or not 1 <= top_k <= MAX_TOP_K:
         return error(f"'top_k' must be an integer between 1 and {MAX_TOP_K}.")
 
+    # Optional filters (both may be omitted or null): keep games with price <= max_price (USD,
+    # free games have price 0) and/or only games that have a multiplayer mode.
+    max_price = body.get("max_price")
+    if max_price is not None and (isinstance(max_price, bool) or not isinstance(max_price, (int, float))
+                                  or max_price != max_price or max_price < 0):
+        return error("'max_price' must be a non-negative number (USD) or null.")
+    multiplayer_only = body.get("multiplayer_only", False)
+    if not isinstance(multiplayer_only, bool):
+        return error("'multiplayer_only' must be true or false.")
+
     # latency_ms measures server-side work only (retrieval + metadata join).
     t0 = time.perf_counter()
     try:
-        hits = RETRIEVERS[model](query.strip(), top_k)
+        hits = _search_with_filters(RETRIEVERS[model], query.strip(), top_k, max_price, multiplayer_only)
     except Exception as e:  # a teammate's retriever crashed; tell the UI why
         return error(f"Retriever '{model}' failed: {e}", 503)
 
@@ -240,6 +320,7 @@ def search():
             "rank": len(results) + 1,
             "header_image": meta.get("header_image"),
             "steam_url": steam_url(str(gid)),
+            **_extra_fields(gid),
         })
 
     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -247,6 +328,7 @@ def search():
         "query": query,
         "model": model,
         "total": len(results),
+        "filters": {"max_price": max_price, "multiplayer_only": multiplayer_only},
         "latency_ms": latency_ms,
         "results": results,
     })
