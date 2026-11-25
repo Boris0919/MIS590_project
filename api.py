@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import time
@@ -18,6 +19,7 @@ MAX_TOP_K = 50
 # If the parquet is missing, the API falls back to the mock list below.
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 # STEAM_DATA overrides the file, e.g. STEAM_DATA=data/games_clean_sample.parquet python api.py
@@ -32,6 +34,13 @@ try:
     ).set_index("app_id")
 except (FileNotFoundError, OSError):
     GAMES_DF = None
+
+# Column arrays for the metadata filters (same row order as GAMES_DF), so a filter
+# over a few thousand candidates is one vectorised lookup instead of a loop of .loc.
+if GAMES_DF is not None:
+    _PRICE = GAMES_DF["price"].to_numpy(dtype=float)
+    _IS_FREE = GAMES_DF["is_free"].to_numpy(dtype=bool)
+    _IS_MULTI = GAMES_DF["is_multiplayer"].to_numpy(dtype=bool)
 
 # ---------------------------------------------------------------------------
 # [1] B: BM25 retriever  (B's bm25_baseline.ipynb, packaged in bm25_retriever.py)
@@ -49,7 +58,49 @@ except (FileNotFoundError, OSError) as e:
     BM25_RETRIEVER = None
     print(f"[bm25] real index unavailable ({e!r}); serving MOCK bm25 results")
 
-# MOCK: still used by the mock retrievers below. Delete once B / C / D plug in real ones.
+# ---------------------------------------------------------------------------
+# [2] C: SBERT + FAISS retriever  (sbert/sbert_retriever.py; see sbert/README.md)
+# ---------------------------------------------------------------------------
+# Loaded ONCE at startup: the MiniLM model (downloaded from Hugging Face on the
+# first run, so that run needs internet) + games.faiss + app_ids.npy from
+# data/index/sbert/ (override the folder with STEAM_SBERT_DIR).
+# If the index files are missing or faiss / torch / sentence-transformers is not
+# installed, retrieve_sbert() falls back to the mock below. A mismatch between the
+# index and app_ids.npy raises AssertionError on purpose: that is a broken setup,
+# not something to hide behind mock results.
+SBERT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+SBERT_DIR = Path(os.environ.get(
+    "STEAM_SBERT_DIR", Path(__file__).resolve().parent / "data" / "index" / "sbert"))
+try:
+    from sbert.sbert_retriever import SbertRetriever
+
+    SBERT = SbertRetriever(SBERT_MODEL, SBERT_DIR / "games.faiss", SBERT_DIR / "app_ids.npy")
+    print(f"[sbert] index ready: {SBERT.index.ntotal:,} docs from {SBERT_DIR}")
+except (FileNotFoundError, RuntimeError, ImportError, OSError) as e:
+    SBERT = None
+    print(f"[sbert] real retriever unavailable ({e!r}); serving MOCK sbert results")
+
+# BM25 and SBERT can only be compared side by side if they search the same games.
+# True/False = same / different corpus; None = at least one of them is the mock.
+if BM25_RETRIEVER is not None and SBERT is not None:
+    SAME_CORPUS = BM25_RETRIEVER.app_ids == SBERT.doc_ids
+    if not SAME_CORPUS:
+        print(f"[warn] BM25 indexes {len(BM25_RETRIEVER.app_ids):,} games but SBERT indexes "
+              f"{len(SBERT.doc_ids):,}: they search DIFFERENT corpora, so side-by-side "
+              f"results are not comparable. Use the same parquet / index pair for both.")
+else:
+    SAME_CORPUS = None
+if SBERT is not None and GAMES_DF is None:
+    print("[warn] SBERT is loaded but the metadata parquet is missing, so every result "
+          "would be dropped (no names to show). Put data/games_clean.parquet in place "
+          "or set STEAM_DATA.")
+elif SBERT is not None:
+    _missing = sum(1 for g in SBERT.doc_ids if int(g) not in GAMES_DF.index)
+    if _missing:
+        print(f"[warn] {_missing:,} of SBERT's {len(SBERT.doc_ids):,} ids are not in the "
+              f"metadata parquet ({DATA_PATH.name}); those results will be skipped.")
+
+# MOCK: fallback only, used when a real retriever / data file is unavailable.
 # Note: mock id "1002" collides with a real game (Rag Doll Kung Fu); when the
 # parquet is loaded, real data wins, so that one mock result shows the real game.
 MOCK_GAMES = [
@@ -136,31 +187,20 @@ _MOCK_SYNONYMS = {
 }
 
 
-# [C] Real SBERT retriever: model + FAISS index are loaded ONCE at startup.
-# The index files are NOT in git (see sbert/README.md); if they are missing, fall back to the mock.
-# SBERT_INDEX overrides the folder, e.g. SBERT_INDEX=data/index/sbert_sample (needed when STEAM_DATA is the sample).
-INDEX_DIR = Path(os.environ.get(
-    "SBERT_INDEX", Path(__file__).resolve().parent / "data" / "index" / "sbert"))
-try:
-    from sbert.sbert_retriever import SbertRetriever
-    SBERT = SbertRetriever("sentence-transformers/all-MiniLM-L6-v2",
-                           INDEX_DIR / "games.faiss", INDEX_DIR / "app_ids.npy")
-except (FileNotFoundError, RuntimeError, ImportError, OSError) as e:
-    print(f"[sbert] real retriever unavailable ({e}); using mock")
-    SBERT = None
+def retrieve_sbert(query: str, top_k: int):
+    """C's real SBERT: all-MiniLM-L6-v2 query encoding + FAISS IndexFlatIP search.
 
-# Sanity check: the SBERT index and the loaded data must come from the same parquet. If most indexed
-# games are missing from the data (e.g. STEAM_DATA=sample but the full SBERT index), api.py skips them
-# and searches return almost nothing.
-if SBERT is not None and GAMES_DF is not None:
-    _in_data = pd.Index([int(g) for g in SBERT.doc_ids]).isin(GAMES_DF.index).mean()
-    if _in_data < 0.99:
-        print(f"[sbert] WARNING: only {_in_data:.1%} of the indexed games exist in {DATA_PATH.name}; "
-              "set STEAM_DATA and SBERT_INDEX as a matching pair (both sample, or both full)")
+    Returns [(game_id: str, score: float)], best first. Scores are cosine
+    similarities (roughly 0-1), NOT comparable with BM25 scores; the UI
+    compares by rank. Falls back to the mock when the index was not loaded.
+    """
+    if SBERT is not None:
+        return SBERT(query, top_k)
+    return _mock_sbert(query, top_k)
 
 
-def _retrieve_sbert_mock(query: str, top_k: int):
-    """MOCK fallback: keyword overlap with synonym expansion, scaled to 0-1."""
+def _mock_sbert(query: str, top_k: int):
+    """MOCK: keyword overlap with synonym expansion, scaled to 0-1. Fallback only."""
     q = set(_tokenize(query))
     expanded = set(q)
     for t in q:
@@ -175,83 +215,18 @@ def _retrieve_sbert_mock(query: str, top_k: int):
     return scored[:top_k]
 
 
-def retrieve_sbert(query: str, top_k: int):
-    """SBERT (all-MiniLM-L6-v2, not fine-tuned) encode + FAISS IndexFlatIP search.
-
-    Returns [(game_id: str, score: float)], best first. Scores are cosine similarities
-    (roughly 0-1), NOT comparable with BM25 scores. The UI compares by rank, not by raw score.
-    Falls back to the mock when the index files are missing.
-    """
-    if SBERT is None:
-        return _retrieve_sbert_mock(query, top_k)
-    return SBERT(query, top_k)
-
-
-# ---------------------------------------------------------------------------
-# [C] Metadata filters (price / multiplayer), applied to EVERY model the same way
-# ---------------------------------------------------------------------------
-# Lookup tables are built ONCE at startup from A's data (O(1) per hit). A filter is applied
-# AFTER retrieval: ask the retriever for more candidates than top_k, drop the games that fail
-# the filter, keep the first top_k survivors. The index itself is never filtered or re-ordered.
-if GAMES_DF is not None:
-    _PRICE = GAMES_DF["price"].astype(float).to_dict()
-    _MULTI = GAMES_DF["is_multiplayer"].fillna(False).astype(bool).to_dict()
-else:
-    _PRICE, _MULTI = {}, {}
-
-
-def _passes(gid, max_price, multiplayer_only) -> bool:
-    """True if the game satisfies the filters. Games with unknown metadata fail an active filter."""
-    try:
-        key = int(gid)
-    except ValueError:
-        return False
-    if max_price is not None:
-        p = _PRICE.get(key)
-        if p is None or p != p or p > max_price:  # p != p: price is NaN
-            return False
-    if multiplayer_only and not _MULTI.get(key, False):
-        return False
-    return True
-
-
-def _search_with_filters(retriever, query, top_k, max_price=None, multiplayer_only=False):
-    """retriever(query, k) -> [(game_id, score)], best first.
-
-    Exact: the result is the first top_k games of the retriever's full ranking that pass the
-    filters. With no filter it is a plain retriever call (same behaviour as before).
-    """
-    if max_price is None and not multiplayer_only:
-        return retriever(query, top_k)
-    cap = max(len(GAMES_DF), top_k) if GAMES_DF is not None else top_k
-    fetch = min(max(top_k * 10, 100), cap)
-    while True:
-        hits = retriever(query, fetch)
-        kept = [(g, s) for g, s in hits if _passes(g, max_price, multiplayer_only)]
-        # stop when: enough survivors / the retriever has nothing more to give / we asked for everything
-        if len(kept) >= top_k or len(hits) < fetch or fetch >= cap:
-            return kept[:top_k]
-        fetch = min(fetch * 5, cap)
-
-
-def _extra_fields(gid) -> dict:
-    """Extra result fields for the UI (None when unknown, e.g. mock games)."""
-    try:
-        key = int(gid)
-    except ValueError:
-        return {"price": None, "is_multiplayer": None}
-    p, m = _PRICE.get(key), _MULTI.get(key)
-    return {"price": None if p is None or p != p else round(p, 2),
-            "is_multiplayer": None if m is None else bool(m)}
-
-
 # Model name (the "model" field in the request) -> retriever function.
-# TODO(D): when the fine-tuned model is ready, point "sbert_ft" at D's
-# retriever (same interface as retrieve_sbert).
+# TODO(D): "sbert_ft" is an ALIAS of the un-fine-tuned sbert until D delivers.
+# When D's model is ready, build its own index
+#     python sbert/sbert_retriever.py --parquet data/games_clean.parquet \
+#         --model <D's model path> --out data/index/sbert_ft
+# load it exactly like SBERT above (SbertRetriever(<D's model path>,
+# data/index/sbert_ft/games.faiss, data/index/sbert_ft/app_ids.npy)) and point
+# this entry at a function that calls it. Never reuse the un-fine-tuned index.
 RETRIEVERS = {
     "bm25": retrieve_bm25,
     "sbert": retrieve_sbert,
-    "sbert_ft": retrieve_sbert,  # MOCK: reuses sbert until D delivers
+    "sbert_ft": retrieve_sbert,
 }
 assert set(RETRIEVERS) == VALID_MODELS
 
@@ -263,13 +238,92 @@ def error(msg: str, code: int = 400):
     return jsonify({"error": msg}), code
 
 
+# --- metadata filters --------------------------------------------------------
+# Optional request field:  "filters": {"max_price": 15, "free_only": true, "multiplayer": true}
+# Applied AFTER retrieval (the indexes are never filtered), identically for every model.
+# When a filter is on we over-fetch (top_k * OVERFETCH, widening up to MAX_FETCH) so that
+# top_k results can survive; a very strict filter may still return fewer than top_k.
+OVERFETCH = 10
+MAX_FETCH = 2000
+FILTER_KEYS = {"max_price", "free_only", "multiplayer"}
+
+
+def parse_filters(raw):
+    """Validate the optional 'filters' object -> (filters or None, error message or None).
+
+    Only switched-on filters are kept (free_only / multiplayer: false means "no filter")."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, "'filters' must be an object."
+    unknown = set(raw) - FILTER_KEYS
+    if unknown:
+        return None, f"Unknown filter(s) {sorted(unknown)}; allowed: {sorted(FILTER_KEYS)}."
+    out = {}
+    price = raw.get("max_price")
+    if price is not None:
+        if isinstance(price, bool) or not isinstance(price, (int, float)) \
+                or not math.isfinite(price) or price < 0:
+            return None, "'filters.max_price' must be a number >= 0."
+        out["max_price"] = float(price)
+    for key in ("free_only", "multiplayer"):
+        val = raw.get(key)
+        if val is not None:
+            if not isinstance(val, bool):
+                return None, f"'filters.{key}' must be true or false."
+            if val:
+                out[key] = True
+    return (out or None), None
+
+
+def apply_filters(hits, flt):
+    """Keep the hits whose game passes `flt`, in the same order. Ids that are not in
+    A's data cannot be checked, so they are dropped when a filter is on."""
+    if not flt or not hits:
+        return hits
+    ids = []
+    for gid, _ in hits:
+        try:
+            ids.append(int(gid))
+        except ValueError:
+            ids.append(-1)
+    pos = GAMES_DF.index.get_indexer(ids)
+    keep = pos >= 0
+    pos = np.where(keep, pos, 0)
+    if "max_price" in flt:
+        keep &= _PRICE[pos] <= flt["max_price"]
+    if flt.get("free_only"):
+        keep &= _IS_FREE[pos]
+    if flt.get("multiplayer"):
+        keep &= _IS_MULTI[pos]
+    return [h for h, k in zip(hits, keep) if k]
+
+
+def run_retriever(model: str, query: str, top_k: int, flt):
+    """Call the model's retriever, then post-filter on metadata; returns <= top_k hits."""
+    fetch_k = top_k if not flt else min(top_k * OVERFETCH, MAX_FETCH)
+    while True:
+        hits = RETRIEVERS[model](query, fetch_k)
+        kept = apply_filters(hits, flt)
+        exhausted = len(hits) < fetch_k          # the retriever has nothing more to give
+        if not flt or len(kept) >= top_k or exhausted or fetch_k >= MAX_FETCH:
+            return kept[:top_k]
+        fetch_k = min(fetch_k * 4, MAX_FETCH)
+
+
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "mode": "mock" if GAMES_DF is None else "data",
-                    "games_loaded": 0 if GAMES_DF is None else len(GAMES_DF),
-                    "retrievers": {"bm25": "real" if BM25_RETRIEVER else "mock",
-                                   "sbert": "real" if SBERT is not None else "mock",
-                                   "sbert_ft": "mock"}})
+    return jsonify({
+        "status": "ok", "mode": "mock" if GAMES_DF is None else "data",
+        "games_loaded": 0 if GAMES_DF is None else len(GAMES_DF),
+        "retrievers": {"bm25": "real" if BM25_RETRIEVER else "mock",
+                       "sbert": "real" if SBERT else "mock",
+                       "sbert_ft": "alias of sbert" if SBERT else "mock"},
+        "corpus": {"bm25_docs": BM25_RETRIEVER.index.N if BM25_RETRIEVER else None,
+                   "sbert_docs": len(SBERT.doc_ids) if SBERT else None,
+                   "same": SAME_CORPUS},
+        "filters_available": GAMES_DF is not None,
+    })
 
 
 @app.post("/search")
@@ -290,20 +344,17 @@ def search():
     if not isinstance(top_k, int) or isinstance(top_k, bool) or not 1 <= top_k <= MAX_TOP_K:
         return error(f"'top_k' must be an integer between 1 and {MAX_TOP_K}.")
 
-    # Optional filters (both may be omitted or null): keep games with price <= max_price (USD,
-    # free games have price 0) and/or only games that have a multiplayer mode.
-    max_price = body.get("max_price")
-    if max_price is not None and (isinstance(max_price, bool) or not isinstance(max_price, (int, float))
-                                  or max_price != max_price or max_price < 0):
-        return error("'max_price' must be a non-negative number (USD) or null.")
-    multiplayer_only = body.get("multiplayer_only", False)
-    if not isinstance(multiplayer_only, bool):
-        return error("'multiplayer_only' must be true or false.")
+    flt, flt_error = parse_filters(body.get("filters"))
+    if flt_error:
+        return error(flt_error)
+    if flt and GAMES_DF is None:
+        return error("Filters need A's data file (data/games_clean.parquet); "
+                     "the API is running in mock mode.", 503)
 
-    # latency_ms measures server-side work only (retrieval + metadata join).
+    # latency_ms measures server-side work only (retrieval + filtering + metadata join).
     t0 = time.perf_counter()
     try:
-        hits = _search_with_filters(RETRIEVERS[model], query.strip(), top_k, max_price, multiplayer_only)
+        hits = run_retriever(model, query.strip(), top_k, flt)
     except Exception as e:  # a teammate's retriever crashed; tell the UI why
         return error(f"Retriever '{model}' failed: {e}", 503)
 
@@ -320,15 +371,14 @@ def search():
             "rank": len(results) + 1,
             "header_image": meta.get("header_image"),
             "steam_url": steam_url(str(gid)),
-            **_extra_fields(gid),
         })
 
     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
     return jsonify({
         "query": query,
         "model": model,
+        "filters": flt,
         "total": len(results),
-        "filters": {"max_price": max_price, "multiplayer_only": multiplayer_only},
         "latency_ms": latency_ms,
         "results": results,
     })
