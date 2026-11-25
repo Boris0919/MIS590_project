@@ -6,3 +6,6 @@ pyarrow
 faiss-cpu
 sentence-transformers
 numpy
+google-genai
+openpyxl
+python-dotenv
