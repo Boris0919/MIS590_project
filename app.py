@@ -20,16 +20,16 @@ EXAMPLES = [
 
 
 # API call (runs in a worker thread: must NOT call any st.* function)
-def call_search(api_url: str, query: str, model: str, top_k: int) -> dict:
+def call_search(api_url: str, query: str, model: str, top_k: int, filters=None) -> dict:
     """POST /search for one model. Never raises; returns a status dict so one
-    failing model does not break the other column."""
+    failing model does not break the other column.
+    `filters` (optional): {"max_price": 15.0, "free_only": True, "multiplayer": True}"""
+    payload = {"query": query, "model": model, "top_k": top_k}
+    if filters:
+        payload["filters"] = filters
     t0 = time.perf_counter()
     try:
-        resp = requests.post(
-            f"{api_url}/search",
-            json={"query": query, "model": model, "top_k": top_k},
-            timeout=30,
-        )
+        resp = requests.post(f"{api_url}/search", json=payload, timeout=30)
         rtt_ms = round((time.perf_counter() - t0) * 1000, 1)
         if resp.status_code != 200:
             try:
@@ -110,6 +110,20 @@ with st.sidebar:
         right_model = None
     top_k = st.slider("Top-K", 1, 20, 5)
 
+    st.subheader("Filters (optional)")
+    use_price = st.checkbox("Max price (USD)")
+    max_price = st.number_input("Max price", min_value=0.0, value=15.0, step=1.0,
+                                disabled=not use_price, label_visibility="collapsed")
+    free_only = st.checkbox("Free games only")
+    multiplayer = st.checkbox("Multiplayer only")
+    filters = {}
+    if use_price:
+        filters["max_price"] = float(max_price)
+    if free_only:
+        filters["free_only"] = True
+    if multiplayer:
+        filters["multiplayer"] = True
+
     if st.button("Check API health"):
         try:
             r = requests.get(f"{api_url}/health", timeout=3)
@@ -143,8 +157,12 @@ if submitted:
     # One request per model, sent in parallel so the comparison is fair and fast.
     with st.spinner("Searching..."):
         with ThreadPoolExecutor(max_workers=len(models)) as pool:
-            futures = [pool.submit(call_search, api_url, query.strip(), m, top_k) for m in models]
+            futures = [pool.submit(call_search, api_url, query.strip(), m, top_k, filters)
+                       for m in models]
             results = [f.result() for f in futures]
+
+    if filters:
+        st.caption("Active filters: " + ", ".join(f"{k}={v}" for k, v in filters.items()))
 
     if len(results) == 1:
         render_result_column(results[0], other_ids=set())
