@@ -184,6 +184,34 @@ elif SBERT is not None:
               "set STEAM_DATA and SBERT_INDEX as a matching pair (both sample, or both full)")
 
 
+# [C/D] Fine-tuned SBERT = D's model folder + the index C built WITH THAT MODEL (query and document
+# vectors must come from the same model, so never pair it with the un-fine-tuned index).
+#   model folder: models/minilm-steam-v1/   (D's folder as delivered; override: SBERT_FT_MODEL)
+#   index folder: data/index/sbert_ft/   (override: SBERT_FT_INDEX)
+# Until both are installed, "sbert_ft" stays an alias of the un-fine-tuned sbert. Neither folder is in git.
+FT_MODEL_DIR = Path(os.environ.get("SBERT_FT_MODEL")
+                    or Path(__file__).resolve().parent / "models" / "minilm-steam-v1")
+FT_INDEX_DIR = Path(os.environ.get("SBERT_FT_INDEX")
+                    or Path(__file__).resolve().parent / "data" / "index" / "sbert_ft")
+SBERT_FT = None
+_ft_missing = [name for name, ok in (
+    (f"model folder {FT_MODEL_DIR} (needs modules.json)", (FT_MODEL_DIR / "modules.json").exists()),
+    (f"index {FT_INDEX_DIR} (needs games.faiss + app_ids.npy)",
+     (FT_INDEX_DIR / "games.faiss").exists() and (FT_INDEX_DIR / "app_ids.npy").exists())) if not ok]
+if _ft_missing:
+    print(f"[sbert_ft] not installed, missing: {'; '.join(_ft_missing)} -> 'sbert_ft' is an alias of sbert")
+else:
+    try:
+        from sbert.sbert_retriever import SbertRetriever
+        SBERT_FT = SbertRetriever(FT_MODEL_DIR, FT_INDEX_DIR / "games.faiss", FT_INDEX_DIR / "app_ids.npy")
+        print(f"[sbert_ft] index ready: {SBERT_FT.index.ntotal:,} docs from {FT_INDEX_DIR}")
+        if SBERT is not None and SBERT_FT.doc_ids != SBERT.doc_ids:
+            print("[warn] the fine-tuned index and the base SBERT index cover different games "
+                  "(different parquet?): sbert vs sbert_ft results are not comparable.")
+    except (FileNotFoundError, RuntimeError, ImportError, OSError) as e:
+        print(f"[sbert_ft] real retriever unavailable ({e!r}); 'sbert_ft' is an alias of sbert")
+
+
 def _retrieve_sbert_mock(query: str, top_k: int):
     """MOCK fallback: keyword overlap with synonym expansion, scaled to 0-1."""
     q = set(_tokenize(query))
@@ -210,6 +238,16 @@ def retrieve_sbert(query: str, top_k: int):
     if SBERT is None:
         return _retrieve_sbert_mock(query, top_k)
     return SBERT(query, top_k)
+
+
+def retrieve_sbert_ft(query: str, top_k: int):
+    """Fine-tuned SBERT (D's model + its own index). Same interface as retrieve_sbert.
+
+    Falls back to the un-fine-tuned sbert (an alias) while the model / index are not installed.
+    """
+    if SBERT_FT is None:
+        return retrieve_sbert(query, top_k)
+    return SBERT_FT(query, top_k)
 
 
 # ---------------------------------------------------------------------------
@@ -309,17 +347,11 @@ def parse_filters(body):
 
 
 # Model name (the "model" field in the request) -> retriever function.
-# TODO(D): "sbert_ft" is an ALIAS of the un-fine-tuned sbert until D delivers.
-# When D's model is ready, build its own index
-#     python sbert/sbert_retriever.py --parquet data/games_clean.parquet \
-#         --model <D's model path> --out data/index/sbert_ft
-# load it exactly like SBERT above (SbertRetriever(<D's model path>,
-# data/index/sbert_ft/games.faiss, data/index/sbert_ft/app_ids.npy)) and point
-# this entry at a function that calls it. Never reuse the un-fine-tuned index.
+# "sbert_ft": see retrieve_sbert_ft (real once D's model and its index are installed).
 RETRIEVERS = {
     "bm25": retrieve_bm25,
     "sbert": retrieve_sbert,
-    "sbert_ft": retrieve_sbert,
+    "sbert_ft": retrieve_sbert_ft,
 }
 assert set(RETRIEVERS) == VALID_MODELS
 
@@ -338,7 +370,8 @@ def health():
         "games_loaded": 0 if GAMES_DF is None else len(GAMES_DF),
         "retrievers": {"bm25": "real" if BM25_RETRIEVER else "mock",
                        "sbert": "real" if SBERT is not None else "mock",
-                       "sbert_ft": "alias of sbert" if SBERT is not None else "mock"},
+                       "sbert_ft": ("real" if SBERT_FT is not None
+                     else "alias of sbert" if SBERT is not None else "mock")},
         "corpus": {"bm25_docs": BM25_RETRIEVER.index.N if BM25_RETRIEVER else None,
                    "sbert_docs": len(SBERT.doc_ids) if SBERT is not None else None,
                    "same": SAME_CORPUS},
