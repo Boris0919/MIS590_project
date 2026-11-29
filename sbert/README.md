@@ -80,9 +80,9 @@ print(np.allclose(idx.reconstruct(0), emb[0]))   # True
 
 | 要放的位置 | Drive 來源 | 說明 |
 |---|---|---|
-| `data/index/sbert/` | Drive 的 `IR_steam/index/sbert` | 未微調索引；直接下載 index 資料夾放進專案的 data 資料夾內就好，**資料夾名稱不用再改** |
-| `data/index/sbert_ft/` | Drive 的 `IR_steam/index/sbert_ft` | 微調索引；放法同上 |
-| `models/minilm-steam-v1/` | Drive 的 `IR_steam/models/minilm-steam-v1` | D 的模型；**整個資料夾(models)下載後，資料夾名稱不用改**，`modules.json` 要在 `models/minilm-steam-v1/` 這一層 |
+| `data/index/sbert/`，例如 `C:\MIS590_project-main/data/index/sbert/` | Drive 的 `IR_steam/index/sbert` | 未微調索引，內有四個檔案；直接下載 index 資料夾放進專案的 data 資料夾內就好，**資料夾名稱不用再改** |
+| `data/index/sbert_ft/`，例如 `C:\MIS590_project-main/data/index/sbert_ft/` | Drive 的 `IR_steam/index/sbert_ft` | 微調索引，內有四個檔案；index 資料夾內就有 sbert 和 sbert_ft 資料夾了 |
+| `models/minilm-steam-v1/`，例如 `C:\MIS590_project-main/models/minilm-steam-v1/` | Drive 的 `IR_steam/models/minilm-steam-v1` | D 的模型；**整個資料夾(models)下載後，資料夾名稱不用改**，`modules.json` 要在 `models/minilm-steam-v1/` 這一層 |
 
 注意：
 - `data/index/` 與 `models/` 都已列入 `.gitignore`，不會被誤傳。
