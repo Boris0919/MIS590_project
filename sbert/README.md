@@ -76,7 +76,7 @@ print(np.allclose(idx.reconstruct(0), emb[0]))   # True
 
 ### 1. 取得模型與索引檔（建議，不需要自己重建）
 
-所有檔案放在 Google Drive (連結：'https://drive.google.com/drive/folders/1VnsrtNuqmwROia1v0TIh2V9ttl80GOZb?usp=drive_link')，**不進 git**：
+所有檔案放在 Google Drive (連結：`https://drive.google.com/drive/folders/1VnsrtNuqmwROia1v0TIh2V9ttl80GOZb?usp=drive_link`)，**不進 git**：
 
 | 要放的位置 | Drive 來源 | 說明 |
 |---|---|---|
