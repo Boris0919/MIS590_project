@@ -9,6 +9,9 @@ Usage in api.py (see TODO(C) / TODO(D); api.py loads it once at startup, with a 
     SBERT("relaxing open-world game", 5)    # -> [("123456", 0.62), ...]  (game_id str, cosine score)
     # D's fine-tuned model: same class, different model path + index folder (data/index/sbert_ft/).
 
+If faiss cannot be imported (Windows Application Control blocks its DLL), SbertRetriever falls back to an
+exact numpy search over emb.npy (same folder as games.faiss): same results, no faiss needed.
+
 Build an index (run from the repo root, on Colab if possible; use the SAME model that will encode queries):
     python sbert/sbert_retriever.py --parquet data/games_clean.parquet \
         --model sentence-transformers/all-MiniLM-L6-v2 --out data/index/sbert
@@ -23,17 +26,46 @@ from pathlib import Path
 import numpy as np
 
 
+class _NumpyFlatIP:
+    """Exact inner-product search over the stored vectors: the same result as faiss.IndexFlatIP
+    (which is also brute force). Used ONLY when faiss cannot be imported, e.g. a Windows
+    Application Control policy blocks faiss's DLL ("DLL load failed ... _swigfaiss")."""
+
+    def __init__(self, emb):
+        self.emb = np.ascontiguousarray(emb, dtype=np.float32)
+        self.ntotal, self.d = self.emb.shape
+
+    def search(self, q, k):
+        scores = self.emb @ q[0]
+        k = min(k, self.ntotal)
+        idx = np.argpartition(-scores, k - 1)[:k] if k < self.ntotal else np.arange(self.ntotal)
+        idx = idx[np.argsort(-scores[idx], kind="stable")]
+        return scores[idx][None, :], idx[None, :]
+
+    def reconstruct(self, i):
+        return self.emb[i]
+
+
 class SbertRetriever:
     def __init__(self, model_name_or_path, index_path, ids_path, device=None):
         # heavy imports live here (not at module top) so `import sbert_retriever` never fails by itself;
         # a missing package shows up as ImportError when api.py constructs the retriever.
-        import faiss
         import torch
         from sentence_transformers import SentenceTransformer
 
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = SentenceTransformer(str(model_name_or_path), device=self.device)
-        self.index = faiss.read_index(str(index_path))
+        try:
+            import faiss
+            self.index = faiss.read_index(str(index_path))
+            self.backend = "faiss"
+        except ImportError as e:  # faiss missing, or its DLL is blocked by the OS
+            emb_path = Path(index_path).with_name("emb.npy")  # saved next to games.faiss
+            if not emb_path.exists():
+                raise
+            print(f"[sbert] faiss unavailable ({e}); using exact numpy search over {emb_path.name}")
+            self.index = _NumpyFlatIP(np.load(emb_path))
+            self.backend = "numpy"
         # position i in the index == row i of games_clean.parquet == doc_ids[i]
         self.doc_ids = [str(x) for x in np.load(ids_path)]
         assert self.index.ntotal == len(self.doc_ids), "index and app_ids.npy do not match"
