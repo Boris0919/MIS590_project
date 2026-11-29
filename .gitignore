@@ -22,3 +22,5 @@ data/index/
 .env
 QueryGenerate/*.jsonl
 queries_gemini.jsonl.failed.txt
+
+models/
