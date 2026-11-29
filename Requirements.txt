@@ -4,7 +4,7 @@ requests
 pandas
 pyarrow
 faiss-cpu
-sentence-transformers
+sentence-transformers>=6.3.0
 numpy
 google-genai
 openpyxl
