@@ -76,16 +76,15 @@ print(np.allclose(idx.reconstruct(0), emb[0]))   # True
 
 ### 1. 取得模型與索引檔（建議，不需要自己重建）
 
-所有檔案放在 Google Drive，**不進 git**：
+所有檔案放在 Google Drive (連結：https://drive.google.com/drive/folders/1VnsrtNuqmwROia1v0TIh2V9ttl80GOZb?usp=drive_link)，**不進 git**：
 
 | 要放的位置 | Drive 來源 | 說明 |
 |---|---|---|
-| `data/index/sbert/` | Drive 的 `IR_steam/index/sbert`：`https://drive.google.com/drive/folders/1VnsrtNuqmwROia1v0TIh2V9ttl80GOZb?usp=drive_link` | 未微調索引；把**資料夾裡的檔案**（`games.faiss`、`app_ids.npy`）放進去 |
-| `data/index/sbert_ft/` | Drive 的 `IR_steam/index/sbert_ft`：`<請填入分享連結>` | 微調索引；放法同上 |
-| `models/minilm-steam-v1/` | Drive 的 `IR_steam/models/minilm-steam-v1`：`<請填入分享連結>` | D 的模型；**整個資料夾下載後，資料夾名稱不用改**，`modules.json` 要在 `models/minilm-steam-v1/` 這一層 |
+| `data/index/sbert/` | Drive 的 `IR_steam/index/sbert` | 未微調索引；直接下載 index 資料夾放進專案的 data 資料夾內就好，**資料夾名稱不用再改** |
+| `data/index/sbert_ft/` | Drive 的 `IR_steam/index/sbert_ft` | 微調索引；放法同上 |
+| `models/minilm-steam-v1/` | Drive 的 `IR_steam/models/minilm-steam-v1` | D 的模型；**整個資料夾(models)下載後，資料夾名稱不用改**，`modules.json` 要在 `models/minilm-steam-v1/` 這一層 |
 
 注意：
-- 索引是複製資料夾**裡面的檔案**，資料夾本身叫什麼不重要；模型則是整個資料夾直接放進 `models/`。
 - `data/index/` 與 `models/` 都已列入 `.gitignore`，不會被誤傳。
 - Windows 的 faiss 讀不了路徑裡有中文等非英文字元的索引檔，請把專案放在英文路徑（例如 `C:\MIS590_project-main`）。
 - 只裝其中一組也能運作：沒有微調模型與索引時，`sbert_ft` 自動等同 `sbert`；兩樣缺一樣，啟動訊息會寫出缺哪一個。
