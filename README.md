@@ -10,7 +10,7 @@ IR 專案的 Streamlit 前端與 Flask API，目前使用**假資料**。
 
 ```bash
 pip install -r requirements.txt
-python api.py            # 終端機 1：Flask，http://127.0.0.1:5000
+python api.py            # 終端機 1：Flask，http://127.0.0.1:5001
 streamlit run app.py     # 終端機 2：前端畫面
 ```
 
@@ -62,6 +62,8 @@ search(query: str, top_k: int) -> list[tuple[str, float]]   # [(game_id, score),
 - 不同 model 的分數不能直接比較（BM25 沒有上限，SBERT 是餘弦相似度），前端以排名比較。
 
 ## 前端
+
+每筆結果是一張卡片：封面圖（`header_image`；若為空則改用 Steam 的標準封面 `.../apps/<app_id>/header.jpg`，再失敗就顯示遊戲名稱）、排名與名稱、價格／多人／分數標籤、簡介（超過 320 字會截斷，滑鼠移上去可看全文），以及「View on Steam」按鈕連到商店頁。
 
 `app.py` 只透過 API 取得資料。如果伺服器位置改變，在側邊欄修改 API URL 即可。
 `render_game_card()` 是唯一讀取結果欄位的地方，若欄位有增減或改名（例如加上 `price`），只需要改這個函式。

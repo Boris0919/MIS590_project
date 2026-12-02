@@ -19,6 +19,7 @@ data/index/
 *.faiss
 *.npy
 
+.claude
 .env
 QueryGenerate/*.jsonl
 queries_gemini.jsonl.failed.txt

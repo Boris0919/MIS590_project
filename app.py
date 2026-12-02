@@ -1,3 +1,4 @@
+import html
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -46,23 +47,88 @@ def call_search(api_url: str, query: str, model: str, top_k: int, filters=None) 
 
 
 # 渲染 function
+STEAM_HEADER_URL = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg"
+DESC_MAX_CHARS = 320
+
+CARD_CSS = """
+<style>
+.gs-cover {position: relative; width: 100%; aspect-ratio: 460 / 215; border-radius: 8px;
+  overflow: hidden; background: linear-gradient(135deg, #1b2838, #2a475e);}
+.gs-cover span {position: absolute; inset: 0; display: flex; align-items: center;
+  justify-content: center; padding: 8px; text-align: center; color: #c7d5e0;
+  font-size: 0.85rem; font-weight: 600;}
+.gs-cover img {position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;}
+.gs-title {font-size: 1.05rem; font-weight: 700; margin: 0 0 4px 0; line-height: 1.3;}
+.gs-rank {color: #66c0f4; margin-right: 6px;}
+.gs-badges {margin: 0 0 6px 0;}
+.gs-badge {display: inline-block; font-size: 0.72rem; padding: 1px 8px; margin: 0 4px 4px 0;
+  border-radius: 999px; background: rgba(102, 192, 244, 0.18); color: inherit;
+  border: 1px solid rgba(102, 192, 244, 0.55);}
+.gs-badge.both {background: rgba(255, 196, 0, 0.18); border-color: rgba(255, 196, 0, 0.6);}
+.gs-desc {font-size: 0.9rem; line-height: 1.45; margin: 0 0 8px 0;}
+</style>
+"""
+
+
+def cover_url(g: dict):
+    """Cover image: the API's header_image, else Steam's standard header for the app id."""
+    if g.get("header_image"):
+        return g["header_image"]
+    gid = str(g.get("game_id", ""))
+    return STEAM_HEADER_URL.format(gid) if gid.isdigit() else None
+
+
+def format_price(price):
+    if price is None:
+        return None
+    return "Free" if price == 0 else f"${price:,.2f}"
+
+
+def short_text(text: str, limit: int = DESC_MAX_CHARS) -> str:
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",.;:") + "…"
+
+
 def render_game_card(g: dict, also_in_other: bool = False) -> None:
     """[2] The only place that reads result fields. Edit here if the API's
     result fields change."""
+    name = html.escape(g.get("name") or "Unknown")
+    url = cover_url(g)
+    # The name sits behind the image: it shows when there is no cover or the image fails to load
+    # (a broken <img> with alt="" draws nothing).
+    img_tag = f'<img src="{html.escape(url)}" alt="" loading="lazy">' if url else ""
+    cover_html = f'<div class="gs-cover"><span>{name}</span>{img_tag}</div>'
+
+    badges = []
+    price = format_price(g.get("price"))
+    if price:
+        badges.append(price)
+    if g.get("is_multiplayer"):
+        badges.append("Multiplayer")
+    badges.append(f"score {g.get('score', '-')}")
+    badge_html = "".join(f'<span class="gs-badge">{html.escape(str(b))}</span>' for b in badges)
+    if also_in_other:
+        badge_html += '<span class="gs-badge both">🔁 in both lists</span>'
+
+    full_desc = g.get("description") or ""
+    desc = html.escape(short_text(full_desc)) if full_desc else "<i>No description</i>"
+
     with st.container(border=True):
-        img_col, text_col = st.columns([1, 3])
+        img_col, text_col = st.columns([2, 3])
         with img_col:
-            if g.get("header_image"):
-                st.image(g["header_image"], use_container_width=True)
-            else:
-                st.markdown("🖼️ *No image*")
+            st.markdown(cover_html, unsafe_allow_html=True)
         with text_col:
-            st.markdown(f"**#{g.get('rank', '-')}  {g.get('name', 'Unknown')}**")
-            tag = "  ·  🔁 also in the other list" if also_in_other else ""
-            st.caption(f"score: {g.get('score', '-')}  ·  game_id: {g.get('game_id', '-')}{tag}")
-            st.write(g.get("description") or "*No description*")
+            st.markdown(
+                f'<p class="gs-title"><span class="gs-rank">#{g.get("rank", "-")}</span>{name}</p>'
+                f'<div class="gs-badges">{badge_html}</div>'
+                f'<p class="gs-desc" title="{html.escape(full_desc)}">{desc}</p>',
+                unsafe_allow_html=True,
+            )
             if g.get("steam_url"):
-                st.link_button("Open on Steam", g["steam_url"])
+                st.link_button("🛒 View on Steam", g["steam_url"], use_container_width=True)
+        st.caption(f"game_id: {g.get('game_id', '-')}")
 
 
 def render_result_column(result: dict, other_ids: set) -> None:
@@ -95,6 +161,7 @@ def result_ids(result: dict) -> set:
 
 # 頁面樣式
 st.set_page_config(page_title="Steam Semantic Search", page_icon="🎮", layout="wide")
+st.markdown(CARD_CSS, unsafe_allow_html=True)
 st.title("🎮 Steam Semantic Search")
 st.caption("Describe the game you want in natural language.")
 
