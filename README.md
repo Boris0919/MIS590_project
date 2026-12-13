@@ -63,6 +63,8 @@ search(query: str, top_k: int) -> list[tuple[str, float]]   # [(game_id, score),
 
 ## 前端
 
+側邊欄「Models to show」用勾選決定要顯示哪些模型（BM25 / SBERT / SBERT fine-tuned，預設勾 BM25 + SBERT），可同時顯示 1–3 個：1 個時全寬，2 個時左右並排，3 個時三欄（卡片改成封面在上、文字在下）。**只有按下 Search 才會呼叫 API**：之後改勾選、Top-K 或篩選條件都不會送出請求，畫面上的結果也不變（會出現「Settings changed」提示），下一次按 Search 才套用新設定。上方會列出各模型兩兩之間的重疊數，卡片上的「also in …」標示這款遊戲還出現在哪些模型的結果中。
+
 每筆結果是一張卡片：封面圖（`header_image`；若為空則改用 Steam 的標準封面 `.../apps/<app_id>/header.jpg`，再失敗就顯示遊戲名稱）、排名與名稱、價格／多人／分數標籤、簡介（超過 320 字會截斷，滑鼠移上去可看全文），以及「View on Steam」按鈕連到商店頁。
 
 `app.py` 只透過 API 取得資料。如果伺服器位置改變，在側邊欄修改 API URL 即可。
