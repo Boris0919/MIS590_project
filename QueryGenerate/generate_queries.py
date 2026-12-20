@@ -3,7 +3,10 @@
 generate_queries.py — 用 Gemini 為 Steam 遊戲批次生成「微調用查詢」(query, doc_text) 配對。
 
 安裝：   pip install -U google-genai pandas pyarrow openpyxl
-金鑰：   設定環境變數 GEMINI_API_KEY（或放在 .env；.env 請務必加進 .gitignore，不要推上共用 repo）
+金鑰：   單一金鑰 → 環境變數 GEMINI_API_KEY（或放在 .env）。
+         多組金鑰輪替 → --keys-file keys.txt（每行一組，# 開頭為註解），或環境變數 GEMINI_API_KEYS（逗號分隔）。
+         keys.txt 與 .env 務必加進 .gitignore，不要推上共用 repo，也不要貼到聊天或群組。
+         某組金鑰的每日額度用完時，會自動換下一組；--model 可給多個（逗號分隔，依序備援）。
 
 常用指令：
   # 1) 先 dry-run，確認抽樣與 prompt 沒問題（不會呼叫 API）
@@ -15,7 +18,7 @@ generate_queries.py — 用 Gemini 為 Steam 遊戲批次生成「微調用查�
   # 3) 正式大批生成（斷線／額度用完後，重跑同一行指令即可自動續跑）
   python generate_queries.py --input games_clean.parquet --n-games 2000 --out queries_gemini.jsonl \
       --eval-queries eval_queries.txt --exclude-ids eval_pool_ids.txt
- 
+
   # 4) 只重新整理輸出（重算「跨遊戲重複」並重新產生 *_clean.jsonl，不呼叫 API）
   python generate_queries.py --out queries_gemini.jsonl --finalize-only
 
@@ -80,6 +83,7 @@ ADULT_RE = re.compile(r"\b(hentai|futanari|nsfw|porn\w*|erotic\w*|lewd|nude|nudi
                       r"18\+|adults? only|ecchi|uncensored|fetish|strip(?:per|tease|\s+poker))\b", re.I)
 
 MAX_TRY = 3
+MAX_CALLS_PER_BATCH = 10     # 單一批次（含拆批重試）最多呼叫幾次，避免無止盡重試
 RETRY_PASS_DEPTH = 2
 
 
@@ -243,15 +247,82 @@ def load_eval_queries(path):
 
 
 # ----------------------------------------------------------------------------- Gemini
-def make_client():
+def load_keys(a):
     try:
         from dotenv import load_dotenv; load_dotenv()
     except Exception:
         pass
-    if not os.environ.get("GEMINI_API_KEY") and not os.environ.get("GOOGLE_API_KEY"):
-        sys.exit("找不到 GEMINI_API_KEY：請先設定環境變數（不要把金鑰寫進程式碼或推上 GitHub）。")
+    keys = []
+    if a.keys_file:
+        keys += [l.strip() for l in Path(a.keys_file).read_text(encoding="utf-8").splitlines()
+                 if l.strip() and not l.strip().startswith("#")]
+    if os.environ.get("GEMINI_API_KEYS"):
+        keys += [k.strip() for k in os.environ["GEMINI_API_KEYS"].split(",") if k.strip()]
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        if os.environ.get(name):
+            keys.append(os.environ[name].strip())
+    keys = list(dict.fromkeys(keys))          # 去重並保持順序
+    if not keys:
+        sys.exit("找不到金鑰：請用 --keys-file、GEMINI_API_KEYS 或 GEMINI_API_KEY 提供（不要把金鑰寫進程式碼或推上 GitHub）。")
+    return keys
+
+
+def make_clients(keys):
     from google import genai
-    return genai.Client()
+    return [genai.Client(api_key=k) for k in keys]
+
+
+class NoKeysLeft(Exception):
+    pass
+
+
+class ModelOverloaded(Exception):
+    pass
+
+
+class KeyPool:
+    """多組金鑰 × 多個模型的輪替。額度是「每個專案、每個模型」各自計算，所以記錄 (key, model) 是否用完。"""
+    def __init__(self, clients, models, rpm):
+        self.slots = [dict(client=c, label=f"key{i + 1}", last=0.0, cooldown=0.0, dead=False,
+                           exhausted=set(), calls=0, streak={}) for i, c in enumerate(clients)]
+        self.models, self.min_gap = models, 60.0 / rpm      # rpm 是「每組金鑰」的上限
+        self.model_cool = {m: 0.0 for m in models}          # 模型過載（503）時的冷卻截止時間
+
+    def acquire(self):
+        avail = []
+        for m in self.models:
+            cands = [s for s in self.slots if not s["dead"] and m not in s["exhausted"]]
+            if cands:
+                avail.append((m, cands))
+        if not avail:
+            if all(s["dead"] for s in self.slots):
+                raise NoKeysLeft("所有金鑰都無法使用，請檢查金鑰是否正確、是否已被停用。")
+            raise DailyQuotaExceeded("所有金鑰與模型的每日額度都已用完")
+        now = time.time()
+        for m, cands in avail:                      # 依優先順序，先挑目前沒有在過載冷卻的模型
+            if self.model_cool[m] <= now:
+                break
+        else:                                       # 全部都在冷卻 → 挑最快結束的
+            m, cands = min(avail, key=lambda x: self.model_cool[x[0]])
+        ready = lambda s: max(s["last"] + self.min_gap, s["cooldown"], self.model_cool[m])
+        s = min(cands, key=ready)                   # 挑最快可以用的那一組
+        wait = ready(s) - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        s["last"] = time.time(); s["calls"] += 1
+        return s, m
+
+    def overload(self, model, secs):
+        self.model_cool[model] = time.time() + secs
+
+    def exhaust(self, slot, model):
+        slot["exhausted"].add(model)
+
+    def cooldown(self, slot, secs):
+        slot["cooldown"] = time.time() + secs
+
+    def kill(self, slot):
+        slot["dead"] = True
 
 
 def call_model(client, model, prompt, temperature):
@@ -307,29 +378,69 @@ class Ctx:
     pass
 
 
+def parse_retry_delay(msg):
+    m = re.search(r"retry(?:Delay|\s+in)\D{0,12}(\d+(?:\.\d+)?)\s*s", msg, re.I)
+    return float(m.group(1)) if m else None
+
+
 def run_batch(ctx, recs, depth=0):
+    """回傳 {game_id: {"qs": [(style, query), ...], "model": 實際使用的模型}}。
+    額度用完（每日額度、或連續多次 429）時不再重試該組金鑰；全部用完就丟出 DailyQuotaExceeded 結束。"""
     prompt = build_prompt(recs)
-    for attempt in range(1, MAX_TRY + 1):
-        wait = ctx.last + 60.0 / ctx.rpm - time.time()
-        if wait > 0:
-            time.sleep(wait)
-        ctx.last = time.time()
+    attempt = 0
+    while attempt < MAX_TRY:
+        if ctx.calls_in_batch >= MAX_CALLS_PER_BATCH:
+            print("  ✗ 這一批已重試太多次，先跳過（下次執行會再處理）", file=sys.stderr)
+            return {}
+        slot, model = ctx.pool.acquire()          # 額度全用完時會丟出 DailyQuotaExceeded / NoKeysLeft
+        ctx.calls_in_batch += 1
         try:
-            text, toks_used = call_model(ctx.client, ctx.model, prompt, ctx.temperature)
+            text, toks_used = call_model(slot["client"], model, prompt, ctx.temperature)
+            slot["streak"][model] = 0
+            ctx.overload_streak = 0
             ctx.tokens += toks_used
             parsed = parse_result(text, recs)
             if parsed:
-                missing = [r for r in recs if r["id"] not in parsed]
+                out = {gid: {"qs": qs, "model": model} for gid, qs in parsed.items()}
+                missing = [r for r in recs if r["id"] not in out]
                 if missing and depth < RETRY_PASS_DEPTH:
-                    parsed.update(run_batch(ctx, missing, depth + 1))
-                return parsed
+                    out.update(run_batch(ctx, missing, depth + 1))
+                return out
             err = "回傳空白或 JSON 格式錯誤"
+        except (DailyQuotaExceeded, NoKeysLeft, ModelOverloaded):
+            raise
         except Exception as e:
-            msg = str(e)
-            if "perday" in msg.lower().replace(" ", "").replace("_", ""):
-                raise DailyQuotaExceeded(msg)
+            msg = str(e); low = msg.lower().replace(" ", "").replace("_", "")
+            if "api_key_invalid" in low or "apikeynotvalid" in low or "permission_denied" in low or "403" in msg:
+                ctx.pool.kill(slot)
+                print(f"  · {slot['label']} 金鑰無效或被拒絕，已停用：{msg[:100]}", file=sys.stderr)
+                continue
+            if ("503" in msg or "UNAVAILABLE" in msg or "high demand" in msg.lower() or "overloaded" in msg.lower()):
+                # 模型暫時過載（不是你的額度問題）：退避後再試，不拆批、不計入失敗次數；有備援模型會優先改用
+                ctx.overload_streak += 1
+                if ctx.overload_streak > ctx.max_overload:
+                    raise ModelOverloaded(f"模型持續過載（連續 {ctx.overload_streak - 1} 次）")
+                wait = min(15 * 2 ** (ctx.overload_streak - 1), 120) + random.uniform(0, 5)
+                ctx.pool.overload(model, wait)
+                ctx.calls_in_batch -= 1
+                print(f"  · {model} 目前需求過高（503），{wait:.0f} 秒後再試"
+                      f"（連續 {ctx.overload_streak}/{ctx.max_overload}）", file=sys.stderr)
+                continue
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                delay = parse_retry_delay(msg)
+                streak = slot["streak"][model] = slot["streak"].get(model, 0) + 1
+                daily = ("perday" in low or "daily" in low or "limit:0" in low or (delay is not None and delay > 300))
+                if daily or streak >= ctx.max_429:
+                    ctx.pool.exhaust(slot, model)      # 不再重試這組；換下一組，全部用完就結束
+                    why = "每日額度用完" if daily else f"連續 {streak} 次 429，視為額度用完"
+                    print(f"  · {slot['label']} 的 {model}：{why}，不再重試這組", file=sys.stderr)
+                else:
+                    ctx.pool.cooldown(slot, min((delay or 63) + 2, 90))
+                    print(f"  · {slot['label']} 每分鐘限流，休息後再試（{streak}/{ctx.max_429}）", file=sys.stderr)
+                continue                                # 429 不計入一般失敗次數，終止條件由 streak 控制
             err = msg[:160]
-            time.sleep(65 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else 2 ** attempt)
+            time.sleep(2 ** (attempt + 1))
+        attempt += 1
         print(f"  ! 第 {attempt}/{MAX_TRY} 次失敗（{len(recs)} 款）：{err}", file=sys.stderr)
     if len(recs) > 1:                       # 整批一直失敗 → 對半拆開再試，找出有問題的單一遊戲
         mid = len(recs) // 2
@@ -382,9 +493,16 @@ def main():
     ap.add_argument("--out", default="queries_gemini.jsonl")
     ap.add_argument("--n-games", type=int, default=50)
     ap.add_argument("--batch-size", type=int, default=10, help="每次請求處理幾款遊戲")
-    ap.add_argument("--model", default="gemini-3.5-flash",
-                    help="模型 ID。若報錯找不到模型，請到 AI Studio 確認目前可用的 Flash 模型名稱（例如 gemini-2.5-flash）")
-    ap.add_argument("--rpm", type=float, default=8, help="每分鐘請求數上限（免費額度偏低，保守設定）")
+    ap.add_argument("--model", default="gemini-3.6-flash",
+                    help="模型 ID，可用逗號給多個作為備援順序，例如 gemini-3.6-flash,gemini-3.8-flash。"
+                         "若報錯找不到模型，請到 AI Studio 確認目前可用的模型名稱")
+    ap.add_argument("--keys-file", help="金鑰清單檔（每行一組；# 開頭為註解）。用完一組自動換下一組")
+    ap.add_argument("--max-429", type=int, default=3,
+                    help="同一組金鑰＋模型連續遇到幾次 429 就視為額度用完、不再重試（預設 3）")
+    ap.add_argument("--max-overload", type=int, default=8,
+                    help="連續遇到幾次 503（模型需求過高）才停止；每次會先等待，等待時間逐次加長（約 15→120 秒），預設 8")
+    ap.add_argument("--max-fail-batches", type=int, default=3, help="連續幾批完全沒有產出就停止（預設 3）")
+    ap.add_argument("--rpm", type=float, default=8, help="「每組金鑰」每分鐘請求數上限（免費額度偏低，保守設定）")
     ap.add_argument("--temperature", type=float, default=0.9)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--id-col", default="app_id"); ap.add_argument("--text-col", default="doc_text")
@@ -418,27 +536,44 @@ def main():
         finalize(a.out); return
 
     checker = Checker(pool, a, load_eval_queries(a.eval_queries))
-    ctx = Ctx(); ctx.client, ctx.model, ctx.rpm, ctx.temperature = make_client(), a.model, a.rpm, a.temperature
-    ctx.last, ctx.tokens = 0.0, 0
+    keys = load_keys(a)
+    models = [m.strip() for m in a.model.split(",") if m.strip()]
+    ctx = Ctx(); ctx.pool = KeyPool(make_clients(keys), models, a.rpm); ctx.temperature, ctx.tokens = a.temperature, 0
+    ctx.max_429, ctx.calls_in_batch = a.max_429, 0
+    ctx.max_overload, ctx.overload_streak = a.max_overload, 0
+    print(f"已載入 {len(keys)} 組金鑰｜模型優先順序：{' → '.join(models)}｜每組 {a.rpm:g} RPM，合計約 {a.rpm * len(keys):g} RPM")
     t0 = time.time()
     try:
+        fail_streak = 0
         with open(a.out, "a", encoding="utf-8") as f:
             for i in range(0, len(todo), a.batch_size):
                 batch = todo[i:i + a.batch_size]
+                ctx.calls_in_batch = 0
                 got = run_batch(ctx, batch)
+                fail_streak = 0 if got else fail_streak + 1
                 for r in batch:
-                    qs = got.get(r["id"], [])
+                    entry = got.get(r["id"], {"qs": [], "model": models[0]})
+                    qs, used_model = entry["qs"], entry["model"]
                     for st, q in qs:
                         flags = checker.check(st, q, r, [o for s2, o in qs if o != q])
                         f.write(json.dumps(dict(game_id=r["id"], query=q, game_text=r["text"], method="llm", style=st,
-                                                doc_version=a.doc_version, model=a.model, auto_pass=not flags,
+                                                doc_version=a.doc_version, model=used_model, auto_pass=not flags,
                                                 flags=flags), ensure_ascii=False) + "\n")
                 f.flush()
                 print(f"[{min(i + a.batch_size, len(todo))}/{len(todo)}] 已用 {time.time() - t0:.0f}s，累計 token {ctx.tokens}")
+                if fail_streak >= a.max_fail_batches:
+                    print(f"\n連續 {fail_streak} 批完全沒有產出，先停止以免浪費請求。進度已保存，請檢查錯誤訊息後重跑。", file=sys.stderr)
+                    break
     except DailyQuotaExceeded:
-        print("\n今日免費額度已用完。進度已保存，明天重跑同一行指令會自動續跑。", file=sys.stderr)
+        print("\n所有金鑰的今日免費額度都已用完。進度已保存；台灣時間下午 4:00（太平洋時間午夜）額度重置後，重跑同一行指令會自動續跑。", file=sys.stderr)
+    except NoKeysLeft as e:
+        print(f"\n{e} 進度已保存。", file=sys.stderr)
+    except ModelOverloaded as e:
+        print(f"\n{e}，先停止。進度已保存；這不是額度問題，稍後（或換個時段）重跑同一行指令即可。", file=sys.stderr)
     except KeyboardInterrupt:
         print("\n已中斷，進度已保存，重跑同一行指令即可續跑。", file=sys.stderr)
+    print("各組金鑰的請求次數：", {sl["label"]: sl["calls"] for sl in ctx.pool.slots},
+          "｜已用完：", {sl["label"]: sorted(sl["exhausted"]) for sl in ctx.pool.slots if sl["exhausted"]})
     finalize(a.out)
     failed = [r["id"] for r in recs if r["id"] not in {x["game_id"] for x in read_jsonl(a.out)}]
     if failed:
